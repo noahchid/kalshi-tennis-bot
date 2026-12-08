@@ -14,6 +14,8 @@ from kalshi_bot.config import (
     KALSHI_MATCH_SERIES,
     MAKER_MAX_ASK,
     MAKER_MAX_POSITION,
+    MAKER_MIN_BANKROLL,
+    MAKER_POSITION_CAP,
     MAKER_MAX_SPREAD,
     MAKER_MIN_BID,
     MAKER_FEE_RATE,
@@ -196,6 +198,7 @@ def plan_quotes(
     stop_hours: float,
     costs: dict[str, float] | None = None,
     stop_minutes: float = 60.0,
+    bankroll: float | None = None,
 ) -> tuple[list[Quote], Counter]:
     """Bids to post this run, plus skip-reason counts.
 
@@ -211,11 +214,21 @@ def plan_quotes(
     each held market; a held side with no finite cost fails closed (the other side
     is not quoted, "pair_cost_unknown"), and a cap under MAKER_MIN_BID skips
     ("pair_lock"). A capped quote keeps the book's yes_bid, so price < yes_bid marks it.
+
+    Bankroll limits (applied when `bankroll` is given): below MAKER_MIN_BANKROLL
+    nothing is planned ("bankroll_floor", counted once). Otherwise a market's
+    position may cost at most MAKER_POSITION_CAP * bankroll: the order is cut to
+    the contracts that still fit, and skipped when not even one does
+    ("bankroll_cap"). Held contracts count at their average cost, or at the ask
+    when that is unknown.
     """
     costs = costs or {}
     skips: Counter = Counter()
     if state.halted:  # a maker fill took liquidity: nothing until the flag is cleared by hand
         skips["halted"] += 1
+        return [], skips
+    if bankroll is not None and not bankroll >= MAKER_MIN_BANKROLL:  # also true for NaN
+        skips["bankroll_floor"] += 1
         return [], skips
     candidates: list[Quote] = []
     by_event: dict[str, EventBooks] = {}
@@ -271,12 +284,22 @@ def plan_quotes(
                 if price < MAKER_MIN_BID - _EPS:
                     skips["pair_lock"] += 1
                     continue
+            count = MAKER_ORDER_COUNT
+            if bankroll is not None:
+                held_cost = costs.get(book.market_ticker)
+                if held_cost is None or not math.isfinite(held_cost):
+                    held_cost = book.yes_ask
+                room = MAKER_POSITION_CAP * bankroll - held * held_cost
+                count = min(count, math.floor(room / price + _EPS))
+                if count < 1:
+                    skips["bankroll_cap"] += 1
+                    continue
             candidates.append(Quote(
                 event_ticker=ev.event_ticker,
                 market_ticker=book.market_ticker,
                 role=book.role,
                 price=price,
-                count=MAKER_ORDER_COUNT,
+                count=count,
                 mid=_mid(book),
                 yes_bid=book.yes_bid,
                 yes_ask=book.yes_ask,
@@ -600,7 +623,8 @@ def run_maker(mode: str, client, plays, state: MakerState, fills_seen: set[str],
 
     positions, costs = _positions(client)
     quotes, skips = plan_quotes(list(events.values()), positions, MAKER_RESTING_BUDGET * bankroll,
-                                state, now, MAKER_STOP_HOURS, costs=costs, stop_minutes=MAKER_STOP_MINUTES)
+                                state, now, MAKER_STOP_HOURS, costs=costs, stop_minutes=MAKER_STOP_MINUTES,
+                                bankroll=bankroll)
     counts.update(skips)
 
     attempt = str(int(now.timestamp()))
