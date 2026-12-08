@@ -82,6 +82,10 @@ MAKER_MIN_BID = 0.05
 MAKER_MAX_ASK = 0.95
 MAKER_ORDER_COUNT = 5
 MAKER_MAX_POSITION = 10
+# Bankroll limits. The contract counts above are absolute, so without these a
+# shrinking bankroll makes each position a growing share of it.
+MAKER_POSITION_CAP = 0.10      # of bankroll: most a single market's position may cost
+MAKER_MIN_BANKROLL = 20.0      # dollars: below this nothing is quoted (resumes by itself above it)
 MAKER_RESTING_BUDGET = 0.40
 MAKER_ORDER_TTL_MIN = 14
 MAKER_ORDER_PREFIX = KALSHI_ORDER_PREFIX + "mk-"
