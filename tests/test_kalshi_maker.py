@@ -26,11 +26,47 @@ def _ev(name="E1", pick=(0.44, 0.48), other=(0.50, 0.54), occ=OCC, start=None):
 
 
 def _plan(events, positions=None, budget=10.0, state=None, now=NOW, stop_hours=4.0, costs=None,
-          stop_minutes=60.0):
+          stop_minutes=60.0, bankroll=None):
     state = state if state is not None else MakerState()
     quotes, skips = plan_quotes(events, positions or {}, budget, state, now, stop_hours, costs=costs,
-                                stop_minutes=stop_minutes)
+                                stop_minutes=stop_minutes, bankroll=bankroll)
     return quotes, skips, state
+
+
+# Bankroll limits: a position may cost at most 10% of bankroll; under $20 nothing is quoted
+def test_order_is_cut_to_what_fits_under_the_bankroll_cap():
+    # cap 10% of $20 = $2.00: 4 contracts at 0.44 ($1.76), 4 at 0.50 ($2.00)
+    quotes, skips, _ = _plan([_ev()], bankroll=20.0)
+    assert {q.market_ticker: q.count for q in quotes} == {"E1-P": 4, "E1-O": 4}
+    assert not skips
+
+
+def test_large_bankroll_keeps_the_full_order():
+    quotes, _, _ = _plan([_ev()], bankroll=1000.0)
+    assert [q.count for q in quotes] == [5, 5]
+
+
+def test_held_position_counts_toward_the_bankroll_cap():
+    # cap $4.00; 5 held at 0.60 = $3.00 leaves $1.00: 2 contracts at 0.44
+    quotes, skips, _ = _plan([_ev()], positions={"E1-P": 5.0}, costs={"E1-P": 0.60}, bankroll=40.0)
+    by = {q.market_ticker: q for q in quotes}
+    assert by["E1-P"].count == 2
+    # 5 held at 0.80 = $4.00 leaves nothing
+    quotes, skips, _ = _plan([_ev()], positions={"E1-P": 5.0}, costs={"E1-P": 0.80}, bankroll=40.0)
+    assert "E1-P" not in {q.market_ticker for q in quotes} and skips["bankroll_cap"] == 1
+
+
+def test_held_position_with_unknown_cost_counts_at_the_ask():
+    # cap $3.00; 5 held at the 0.48 ask = $2.40 leaves $0.60: 1 contract at 0.44
+    quotes, _, _ = _plan([_ev()], positions={"E1-P": 5.0}, bankroll=30.0)
+    assert {q.market_ticker: q.count for q in quotes}["E1-P"] == 1
+
+
+def test_nothing_is_quoted_below_the_bankroll_floor():
+    for low in (19.99, 0.0, float("nan")):
+        quotes, skips, state = _plan([_ev()], bankroll=low)
+        assert quotes == [] and skips == {"bankroll_floor": 1}
+        assert state.first_mid("E1", "E1-P") is None
 
 
 def test_quotes_both_sides_at_best_bid_count_five():
@@ -483,7 +519,10 @@ def test_unreadable_position_fails_closed():
     assert counts["position_cap"] == 1 and counts["pair_cost_unknown"] == 1
 
 
-def test_resting_budget_is_fraction_of_bankroll():
+def test_resting_budget_is_fraction_of_bankroll(monkeypatch):
+    # The bankroll limits are switched off here so the budget rule is seen alone.
+    monkeypatch.setattr("kalshi_bot.maker.MAKER_MIN_BANKROLL", 0.0)
+    monkeypatch.setattr("kalshi_bot.maker.MAKER_POSITION_CAP", 1.0)
     fake = _mfake()
     # budget 0.40 * 10 = 4.00: DUC (2.20) fits, SON (2.80) would make 5.00
     quotes, _, counts = _mrun(fake, bankroll=10.0)

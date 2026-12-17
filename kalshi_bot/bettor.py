@@ -295,7 +295,7 @@ def _push_bet_log(store, new_rows: pd.DataFrame, sha: str | None) -> None:
         store.put(BETS_FILE, KALSHI_BETS_PATH.read_bytes(), sha, "bot: bet log")
         return
     except StateError as e:
-        if e.status_code not in (409, 422):
+        if not _retryable(e):
             raise
     remote_raw, remote_sha = store.get(BETS_FILE)
     if remote_raw is not None:
@@ -333,6 +333,12 @@ def _append_rows(raw: bytes | None, rows: list[dict], columns: list[str]) -> byt
     return buf.getvalue()
 
 
+def _retryable(e: StateError) -> bool:
+    """A write worth one more try after a fresh read: the branch moved (409/422) or
+    GitHub failed on its side (5xx)."""
+    return e.status_code in (409, 422) or (e.status_code or 0) >= 500
+
+
 def _push_appended(store, path: str, raw: bytes | None, sha: str | None, rows: list[dict],
                    columns: list[str], message: str) -> None:
     """Append rows to a parquet file in the state repo; on a write conflict, re-read
@@ -343,7 +349,7 @@ def _push_appended(store, path: str, raw: bytes | None, sha: str | None, rows: l
         store.put(path, _append_rows(raw, rows, columns), sha, message)
         return
     except StateError as e:
-        if e.status_code not in (409, 422):
+        if not _retryable(e):
             raise
     raw, sha = store.get(path)
     store.put(path, _append_rows(raw, rows, columns), sha, message)
@@ -361,7 +367,7 @@ def _push_replaced(store, path: str, build, raw: bytes | None, sha: str | None,
         store.put(path, data, sha, message)
         return
     except StateError as e:
-        if e.status_code not in (409, 422):
+        if not _retryable(e):
             raise
     raw, sha = store.get(path)
     store.put(path, build(raw), sha, message)
@@ -436,8 +442,11 @@ def _maker_step(mode: str, client, plays: list[Play], store, now: pd.Timestamp,
     fills_seen is rebuilt from the persisted fills file every run (never stored on its
     own), so a run that dies after reading fills loses nothing: the next run re-reads them.
     The three files are pushed state first, then quotes, then fills (the most recoverable:
-    the next run re-reads them from Kalshi); each push is attempted even when an earlier
-    one failed, and the first failure is raised once all three were attempted.
+    the next run re-reads them from Kalshi). A failed quotes push does not stop the fills
+    push, but a failed state push does: the halt flag lives only in the state, and a
+    taker fill sets it only while that fill is new. Recording the fill without the state
+    would lose the halt, so the fills are left for the next run to read again. The first
+    failure is raised once every push that should run was attempted.
     """
     fills_raw, fills_sha = fills_file
     quotes_raw, quotes_sha = store.get(QUOTES_FILE)
@@ -456,19 +465,24 @@ def _maker_step(mode: str, client, plays: list[Play], store, now: pd.Timestamp,
     print(f"  {summarize_maker(mode, counts, len(quote_rows))}")
 
     pushes = (
-        lambda: _push_replaced(store, MAKER_STATE_FILE, lambda raw: store_env_state(raw, KALSHI_ENV, state),
-                               state_raw, state_sha, "bot: maker state"),
-        lambda: _push_appended(store, QUOTES_FILE, quotes_raw, quotes_sha, quote_rows, QUOTE_COLUMNS,
-                               "bot: maker quotes"),
-        lambda: _push_appended(store, MAKER_FILLS_FILE, fills_raw, fills_sha, fill_rows, FILL_COLUMNS,
-                               "bot: maker fills"),
+        ("state", lambda: _push_replaced(store, MAKER_STATE_FILE,
+                                         lambda raw: store_env_state(raw, KALSHI_ENV, state),
+                                         state_raw, state_sha, "bot: maker state")),
+        ("quotes", lambda: _push_appended(store, QUOTES_FILE, quotes_raw, quotes_sha, quote_rows,
+                                          QUOTE_COLUMNS, "bot: maker quotes")),
+        ("fills", lambda: _push_appended(store, MAKER_FILLS_FILE, fills_raw, fills_sha, fill_rows,
+                                         FILL_COLUMNS, "bot: maker fills")),
     )
     errors = []
-    for push in pushes:
+    state_saved = True
+    for name, push in pushes:
+        if name == "fills" and not state_saved:
+            continue
         try:
             push()
         except Exception as e:  # keep pushing the others; raised below
             errors.append(e)
+            state_saved = state_saved and name != "state"
     if errors:
         raise errors[0]
     if counts["expiry_check_failed"]:  # a bid may rest without an expiry: fail the run (red)

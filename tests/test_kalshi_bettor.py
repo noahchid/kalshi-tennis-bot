@@ -829,10 +829,51 @@ def test_maker_push_failure_still_pushes_other_files_and_exits_1(monkeypatch, tm
     store.files["kalshi_maker_state.json"] = b'{"first_mid": {}, "retired": {}}'  # forces a state push
     assert _main(monkeypatch, tmp_path, store, fake, policy="maker", now=NOW + pd.Timedelta(minutes=15)) == 1
     maker_files = [p for p in store.attempts if p.startswith("kalshi_maker") or p == "kalshi_quotes.parquet"]
-    assert maker_files == ["kalshi_maker_state.json", "kalshi_quotes.parquet", "kalshi_maker_fills.parquet"]
+    # the failing quotes file is tried twice (a server error gets one retry), then fills still go
+    assert maker_files == ["kalshi_maker_state.json", "kalshi_quotes.parquet", "kalshi_quotes.parquet",
+                           "kalshi_maker_fills.parquet"]
     assert store.files["kalshi_maker_state.json"] != b'{"first_mid": {}, "retired": {}}'
     assert len(_read_parquet_file(store, "kalshi_maker_fills.parquet")) == 1
     assert "HTTP 502" in capsys.readouterr().out
+
+
+# The halt flag lives only in the state file, and a taker fill sets it only while the
+# fill is new. If the state write fails, the fill must not be recorded either.
+def test_halt_survives_a_failed_state_write(monkeypatch, tmp_path):
+    store, fake = _FakeStore({"plays.json": _plays_bytes()}), _fake()
+    assert _main(monkeypatch, tmp_path, store, fake, policy="maker") == 0
+    duc = next(o["order_id"] for o in fake.orders if o["ticker"].endswith("-DUC"))
+    fake.fill_resting(duc, 5, ts=NOW + pd.Timedelta(minutes=3), is_taker=True)
+    store.error_paths["kalshi_maker_state.json"] = 500
+    store.attempts.clear()
+    assert _main(monkeypatch, tmp_path, store, fake, policy="maker", now=NOW + pd.Timedelta(minutes=15)) == 1
+    assert "kalshi_maker_fills.parquet" not in store.attempts
+    assert "kalshi_maker_fills.parquet" not in store.files
+
+    store.error_paths.clear()
+    placed = len(fake.placed)
+    assert _main(monkeypatch, tmp_path, store, fake, policy="maker", now=NOW + pd.Timedelta(minutes=30)) == 0
+    assert len(fake.placed) == placed                      # still halted: nothing new quoted
+    doc = json.loads(store.files["kalshi_maker_state.json"])
+    assert any(v.get("halted") for v in doc.values() if isinstance(v, dict)), doc
+    assert len(_read_parquet_file(store, "kalshi_maker_fills.parquet")) == 1   # recorded once, now
+
+
+def test_state_write_is_retried_once_after_a_server_error(monkeypatch, tmp_path):
+    store, fake = _FakeStore({"plays.json": _plays_bytes()}), _fake()
+
+    real_put, failed = store.put, []
+
+    def flaky_put(path, data, sha, message):
+        if path == "kalshi_maker_state.json" and not failed:
+            failed.append(path)
+            from kalshi_bot.state import StateError
+            raise StateError(f"writing {path} failed", 500)
+        return real_put(path, data, sha, message)
+
+    store.put = flaky_put
+    assert _main(monkeypatch, tmp_path, store, fake, policy="maker") == 0
+    assert failed and "kalshi_maker_state.json" in store.files
 
 
 # I3: fills are classified by the bot's own logged order ids when Kalshi's order history has a gap
